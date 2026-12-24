@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WF Stats — статистика кланов и игроков Warface</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{--bg:#0d0f12;--card:#151921;--o:#ff6b00;--c:#00e5ff;--line:#262d3a;--t:#e8ecf2;--m:#8b95a7;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.5 Inter,system-ui,sans-serif}
+header,main{max-width:1100px;margin:auto;padding:16px}h1{margin:0 0 8px;font-size:28px}h1 b{color:var(--o)}
+nav,.bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+button,input,select,textarea,.btn{font:inherit;color:var(--t);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 12px}
+button,.btn{cursor:pointer}button:hover,.btn:hover{border-color:var(--c)}:focus-visible{outline:2px solid var(--c)}
+button.on{background:var(--o);border-color:var(--o);color:#000;font-weight:600}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
+.clan{text-align:left}.clan.on{background:var(--card);color:var(--t);border-color:var(--o)}
+.num{font:700 22px 'JetBrains Mono',monospace;color:var(--c)}small{color:var(--m)}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left}th{color:var(--m);cursor:pointer}
+tbody tr{cursor:pointer}tbody tr:hover{background:#1c222d}
+.tag{border:1px solid var(--c);color:var(--c);border-radius:4px;padding:1px 6px;font-size:12px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#555;margin-right:6px}.dot.y{background:#3ddc84}
+.chart{height:240px;position:relative}
+dialog{background:var(--bg);color:var(--t);border:1px solid var(--o);border-radius:12px;width:min(720px,94vw);max-height:90vh}
+dialog::backdrop{background:#000b}label{display:block;color:var(--m);font-size:12px}label>*{width:100%;margin-top:2px}
+pre{overflow:auto;background:#0a0c0f;border:1px solid var(--line);padding:12px;border-radius:8px;font:500 12px 'JetBrains Mono',monospace}
+.empty{padding:24px;text-align:center;color:var(--m)}
+</style>
+</head>
+<body>
+<header>
+  <h1>WF <b>Stats</b></h1>
+  <nav id="nav"></nav>
+</header>
+<main id="app"></main>
+<dialog id="dlg"></dialog>
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const CLS=['Штурмовик','Медик','Инженер','Снайпер','СЭД'], SRV=['Альфа','Браво','Чарли'];
+const RANKS=['Рядовой','Сержант','Лейтенант','Капитан','Майор','Полковник','Генерал','Маршал'];
+const MONTHS=['Июл','Авг','Сен','Окт','Ноя','Дек'], KEY='wfstats-v2';
+
+/* Своя база начинается пустой: в неё попадают только сохранённые вами игроки */
+function empty(){return {clans:[],players:[]}}
+
+/* ---------- Проверка и хранение ---------- */
+function valid(d){
+  const num=v=>Number.isFinite(v)&&v>=0, str=v=>typeof v==='string'&&v.trim()!=='';
+  if(!d||!Array.isArray(d.clans)||!Array.isArray(d.players)) throw Error('нужны массивы clans и players');
+  d.clans.forEach((c,i)=>{if(![c.id,c.name,c.tag,c.server].every(str)||!num(c.points)) throw Error(`ошибка в клане №${i+1}`)});
+  d.players.forEach((p,i)=>{
+    if(![p.id,p.nick,p.cls,p.rank].every(str)||![p.kills,p.kd,p.wr,p.pveWins,p.pveKd,p.act].every(num)
+      ||!Array.isArray(p.ach)||!Array.isArray(p.hist)||!p.hist.every(h=>h&&str(h.m)&&num(h.kd)&&num(h.act))) throw Error(`ошибка в игроке №${i+1}`);
+  });
+  d.proxy=typeof d.proxy==='string'?d.proxy:'';
+  return d;
+}
+let db;
+try{db=valid(JSON.parse(localStorage.getItem(KEY)))}catch{db=empty()}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(db))}catch{alert('Браузер не дал сохранить данные. Сделайте экспорт JSON.')}}
+
+/* ---------- Вычисления ---------- */
+const members=id=>db.players.filter(p=>p.clan===id);
+const avg=(a,f)=>a.length?a.reduce((s,x)=>s+f(x),0)/a.length:0;
+const clanOf=p=>db.clans.find(c=>c.id===p.clan);
+const place=c=>1+db.clans.filter(x=>x.points>c.points).length;
+const clanStat=c=>{const m=members(c.id);return{n:m.length,kd:avg(m,p=>p.kd),wr:avg(m,p=>p.wr),act:avg(m,p=>p.act),points:c.points}};
+
+/* ---------- Состояние и графики ---------- */
+const state={tab:'live',q:'',cls:'',srv:'',sort:'kd',clan:'c1',col:'kd',dir:-1,mode:'players',a:'',b:''};
+const charts={};
+function chart(id,type,labels,sets){
+  charts[id]?.destroy();
+  const el=document.getElementById(id); if(!el) return;
+  if(!window.Chart){el.parentNode.textContent='График недоступен: Chart.js не загрузился.';return}
+  charts[id]=new Chart(el,{type,data:{labels,datasets:sets.map((s,i)=>({label:s[0],data:s[1],borderColor:i?'#00e5ff':'#ff6b00',backgroundColor:i?'#00e5ff99':'#ff6b0099',yAxisID:s[2]||'y'}))},
+    options:{maintainAspectRatio:false,color:'#8b95a7',scales:{y:{ticks:{color:'#8b95a7'},grid:{color:'#262d3a'}},
+      ...(sets.some(s=>s[2])&&{y1:{position:'right',ticks:{color:'#00e5ff'},grid:{display:false}}}),x:{ticks:{color:'#8b95a7'}}}}});
+}
+const canvas=id=>`<div class="card chart"><canvas id="${id}"></canvas></div>`;
+const kpi=(k,v)=>`<div class="card"><small>${k}</small><div class="num">${esc(v)}</div></div>`;
+const opts=(list,sel)=>list.map(x=>{const [v,t]=Array.isArray(x)?x:[x,x];return`<option value="${esc(v)}" ${v===sel?'selected':''}>${esc(t)}</option>`}).join('');
+
+/* Таблица игроков с сортировкой по клику на заголовок */
+function table(list){
+  if(!list.length) return '<div class="card empty">Никого не найдено. Измените фильтры или добавьте бойца.</div>';
+  const cols=[['nick','Ник'],['cls','Класс'],['rank','Ранг'],['kd','K/D'],['wr','Винрейт'],['act','Матчей/нед']];
+  const k=state.col, val=p=>k==='rank'?RANKS.indexOf(p.rank):p[k];
+  list=[...list].sort((a,b)=>state.dir*(typeof val(a)==='number'?val(a)-val(b):String(val(a)).localeCompare(val(b))));
+  return `<div class="card scroll"><table><thead><tr>${cols.map(([c,t])=>`<th data-col="${c}">${t}${c===k?(state.dir<0?' ↓':' ↑'):''}</th>`).join('')}</tr></thead><tbody>${list.map(p=>
+    `<tr data-player="${esc(p.id)}" tabindex="0"><td><span class="dot ${p.online?'y':''}" title="${p.online?'онлайн':'офлайн'}"></span>${esc(p.nick)}</td><td><span class="tag">${esc(p.cls)}</span></td><td><span class="tag">${esc(p.rank)}</span></td><td>${p.kd.toFixed(2)}</td><td>${p.wr}%</td><td>${p.act}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+/* ---------- Разделы ---------- */
+const TABS={live:'Поиск в игре',players:'Мои игроки',clans:'Мои кланы',compare:'Сравнение',api:'API и Публикация'};
+function render(){
+  $('#nav').innerHTML=Object.entries(TABS).map(([k,t])=>`<button data-tab="${k}" class="${state.tab===k?'on':''}">${t}</button>`).join('');
+  const t=state.tab;
+  if(t==='clans'||t==='players'){
+    $('#app').innerHTML=`<div class="bar">
+      <input id="q" type="search" placeholder="${t==='clans'?'Название или тег':'Ник, клан или тег'}" aria-label="Поиск" value="${esc(state.q)}">
+      <select data-f="cls" aria-label="Класс">${opts([['','Все классы'],...CLS],state.cls)}</select>
+      <select data-f="srv" aria-label="Сервер">${opts([['','Все серверы'],...SRV],state.srv)}</select>
+      <select data-f="sort" aria-label="Сортировка">${opts([['kd','По K/D'],['wr','По винрейту'],['points','По очкам клана']],state.sort)}</select>
+      <button data-act="${t==='clans'?'addClan':'addPlayer'}">${t==='clans'?'Добавить клан':'Добавить бойца'}</button></div><div id="list"></div>`;
+    renderList();
+  } else if(t==='compare') renderCompare(); else if(t==='live') renderLive(); else renderApi();
+}
+function renderList(){
+  const q=state.q.trim().toLowerCase(), hit=(...s)=>s.some(x=>String(x??'').toLowerCase().includes(q));
+  if(state.tab==='players'){
+    const list=db.players.filter(p=>{const c=clanOf(p);return hit(p.nick,c?.name,c?.tag)&&(!state.cls||p.cls===state.cls)&&(!state.srv||c?.server===state.srv)});
+    if(state.sort==='points') list.sort((a,b)=>(clanOf(b)?.points||0)-(clanOf(a)?.points||0));
+    $('#list').innerHTML=table(list); return;
+  }
+  const list=db.clans.filter(c=>hit(c.name,c.tag)&&(!state.srv||c.server===state.srv)&&(!state.cls||members(c.id).some(p=>p.cls===state.cls)))
+    .sort((a,b)=>clanStat(b)[state.sort]-clanStat(a)[state.sort]);
+  const c=list.find(x=>x.id===state.clan)||list[0];
+  if(!c){$('#list').innerHTML='<div class="card empty">Кланы не найдены. Измените фильтры или добавьте клан.</div>';return}
+  const s=clanStat(c), m=members(c.id);
+  $('#list').innerHTML=`<div class="grid">${list.map(x=>`<button class="card clan ${x===c?'on':''}" data-clan="${esc(x.id)}"><b>[${esc(x.tag)}] ${esc(x.name)}</b><br><small>${esc(x.server)}, ${x.points} очков</small></button>`).join('')}</div>
+    <h2>${esc(c.name)}</h2><div class="grid">${kpi('Участники',s.n)}${kpi('Средний K/D',s.kd.toFixed(2))}${kpi('Очки',c.points)}${kpi('Место в топе базы','#'+place(c))}${kpi('Матчей в неделю на бойца',s.act.toFixed(0))}</div>
+    ${canvas('clanChart')}<br>${table(m.filter(p=>!state.cls||p.cls===state.cls))}`;
+  const labels=[...new Set(m.flatMap(p=>p.hist.map(h=>h.m)))];
+  const series=k=>labels.map(l=>+avg(m.flatMap(p=>p.hist.filter(h=>h.m===l)),h=>h[k]).toFixed(2));
+  chart('clanChart','line',labels,[['Средний K/D',series('kd')],['Активность',series('act'),'y1']]);
+}
+function renderCompare(){
+  const isP=state.mode==='players', list=isP?db.players:db.clans;
+  const a=list.find(x=>x.id===state.a)||list[0], b=list.find(x=>x.id===state.b)||list[1];
+  const bar=`<div class="bar"><select data-f="mode">${opts([['players','Игроки'],['clans','Кланы']],state.mode)}</select>`;
+  if(!a||!b){$('#app').innerHTML=bar+'</div><div class="card empty">Для сравнения нужны минимум две записи.</div>';return}
+  const names=list.map(x=>[x.id,x.nick||x.name]);
+  const rows=isP?[['K/D','kd'],['Винрейт, %','wr'],['Убийства','kills'],['Победы PvE','pveWins'],['PvE K/D','pveKd'],['Матчей/нед','act']]
+    :[['Участники','n'],['Средний K/D','kd'],['Средний винрейт, %','wr'],['Очки','points'],['Активность','act']];
+  const x=isP?a:clanStat(a), y=isP?b:clanStat(b), f=v=>+v.toFixed(2);
+  const cell=(v,o)=>`<td style="${v>o?'color:var(--o);font-weight:700':''}">${f(v)}</td>`;
+  $('#app').innerHTML=`${bar}<select data-f="a">${opts(names,a.id)}</select><select data-f="b">${opts(names,b.id)}</select></div>
+    <div class="card scroll"><table><tr><th>Показатель</th><th>${esc(a.nick||a.name)}</th><th>${esc(b.nick||b.name)}</th></tr>${rows.map(([t,k])=>`<tr><td>${t}</td>${cell(x[k],y[k])}${cell(y[k],x[k])}</tr>`).join('')}</table></div><br>${canvas('cmp')}`;
+  const small=rows.filter(r=>['kd','wr','act','pveKd'].includes(r[1]));
+  chart('cmp','bar',small.map(r=>r[0]),[[a.nick||a.name,small.map(r=>f(x[r[1]]))],[b.nick||b.name,small.map(r=>f(y[r[1]]))]]);
+}
+/* ---------- Реальные данные из игры (через /api/wf) ---------- */
+const CLASSNO=['Штурмовик','Медик','Снайпер','Инженер','СЭД']; // порядок из документации API
+let found=null;
+const FAV={Rifleman:'Штурмовик',Medic:'Медик',Engineer:'Инженер',Recon:'Снайпер',Heavy:'СЭД'};
+const num=v=>v==null||v===''?'—':(+v).toLocaleString('ru');
+function profile(d){
+  const block=(title,items)=>`<h3>${title}</h3><div class="grid">${items.map(([k,v])=>kpi(k,v)).join('')}</div>`;
+  const w=+d.pvp_wins||0, l=+d.pvp_lost||0;
+  return block('Общее',[['Ранг',num(d.rank_id)],['Опыт',num(d.experience)],['Часов в игре',num(d.playtime_h)],['Любимый класс PvP',FAV[d.favoritPVP]||d.favoritPVP||'—'],['Любимый класс PvE',FAV[d.favoritPVE]||d.favoritPVE||'—']])
+    +block('PvP',[['У/С',num(d.pvp)],['Убийства',num(d.kill)],['Смерти',num(d.death)],['Победы',num(d.pvp_wins)],['Поражения',num(d.pvp_lost)],['Процент побед',w+l?Math.round(100*w/(w+l))+'%':'—']])
+    +block('PvE',[['У/С',num(d.pve)],['Убийства',num(d.pve_kill)],['Смерти',num(d.pve_death)],['Победы',num(d.pve_wins)]]);
+}
+async function api(path,params={}){
+  const r=await fetch('/api/wf?'+new URLSearchParams({path,...params}));
+  const d=await r.json().catch(()=>{throw Error('прокси /api/wf не найден: опубликуйте сайт на Vercel вместе с папкой api')});
+  if(!r.ok) throw Error(d.message||'HTTP '+r.status);
+  return d;
+}
+function renderLive(){
+  $('#app').innerHTML=`<form data-kind="search" class="bar"><select name="type" aria-label="Что искать">${opts([['player','Игрок'],['clan','Клан']],'player')}</select><input name="term" required maxlength="64" placeholder="Точный ник или название клана" aria-label="Ник или клан"><button class="on">Найти</button></form>
+  <div class="bar"><select id="topcls" aria-label="Класс">${opts([['','Все классы'],...CLASSNO.map((c,i)=>[String(i+1),c])],'')}</select><button data-act="top">Показать топ-100</button></div><div id="out"></div>`;
+  find('top','');
+}
+const links=(list,type,key)=>list.map(x=>x[key]&&x[key]!=='-'?`<button data-find="${type}" data-term="${esc(x[key])}">${esc(x[key])}</button>`:'—');
+async function find(type,term){
+  const out=$('#out'); out.innerHTML='<div class="card empty">Загрузка…</div>';
+  try{
+    if(type==='player'){
+      const d=await api('user/stat',{name:term});
+      if(!d.nickname) throw Error(d.message||'игрок не найден');
+      found=d;
+      out.innerHTML=`<h2>${esc(d.nickname)}</h2><div class="bar">${d.clan_name?`Клан: ${links([d],'clan','clan_name')[0]}`:'Без клана'}<button data-act="keep">Сохранить в мою базу</button></div>
+      ${profile(d)}`;
+    }else if(type==='clan'){
+      const d=await api('clan/members',{clan:term});
+      if(!d.members?.length) throw Error(d.message||'клан не найден');
+      const names=links(d.members,'player','nickname');
+      out.innerHTML=`<h2>${esc(d.name||term)} <small>${d.members.length} участников</small></h2><div class="card scroll"><table><tr><th>Ник</th><th>Ранг</th><th>Роль</th><th>Очки</th></tr>${d.members.map((m,i)=>`<tr><td>${names[i]}</td><td>${esc(m.rank_id??'—')}</td><td>${esc(m.clan_role??'—')}</td><td>${esc(m.clan_points??'—')}</td></tr>`).join('')}</table></div>`;
+    }else{
+      const d=await api('rating/top100',term?{class:term}:{});
+      if(!Array.isArray(d)||!d.length) throw Error('рейтинг пуст');
+      const n=links(d,'player','nickname'), c=links(d,'clan','clan');
+      out.innerHTML=`<div class="card scroll"><table><tr><th>№</th><th>Игрок</th><th>Клан</th></tr>${d.map((x,i)=>`<tr><td>${i+1}</td><td>${n[i]}</td><td>${c[i]}</td></tr>`).join('')}</table></div>`;
+    }
+  }catch(e){out.innerHTML=`<div class="card empty">Не удалось получить данные: ${esc(e.message)}. Проверьте написание.</div>`}
+}
+/* Перенос найденного игрока в локальную базу */
+function keep(){
+  const d=found, n=v=>Math.max(0,+v||0), w=n(d.pvp_wins), l=n(d.pvp_lost);
+  let c=d.clan_name&&db.clans.find(x=>x.name===d.clan_name);
+  if(d.clan_name&&!c){c={id:crypto.randomUUID(),name:d.clan_name,tag:d.clan_name.slice(0,4),server:'—',points:0};db.clans.push(c)}
+  let p=db.players.find(x=>x.nick===d.nickname);
+  if(!p){p={id:crypto.randomUUID(),nick:d.nickname,cls:FAV[d.favoritPVP]||'Не указан',rank:'Ранг '+(d.rank_id??'—'),online:false,act:0,ach:[],hist:[]};db.players.push(p)}
+  Object.assign(p,{clan:c?c.id:'',kills:n(d.kill),kd:n(d.pvp),wr:w+l?Math.round(100*w/(w+l)):0,pveWins:n(d.pve_wins),pveKd:n(d.pve)});
+  snapshot(p);save();alert('Игрок сохранён в вашу базу.');
+}
+
+/* ---------- Раздел API ---------- */
+function renderApi(){
+  $('#app').innerHTML=`<div class="card"><h2>Откуда берутся данные</h2><p>«Поиск в игре» обращается к <a style="color:var(--c)" href="https://ru.warface.com/wiki/index.php/API" target="_blank" rel="noopener">API русскоязычной Warface</a> через функцию <code>api/wf.js</code> на том же домене. Ответы кэшируются на 10 минут. Вкладки «Мои игроки» и «Мои кланы» показывают то, что вы сохранили или добавили сами.</p></div><br>
+  <div class="card"><h2>Данные</h2><div class="bar"><button data-act="export">Экспорт JSON</button><label class="btn" style="width:auto">Импорт JSON<input id="imp" type="file" accept=".json" hidden></label><button data-act="reset">Очистить базу</button></div></div>`;
+}
+
+/* ---------- Модальные окна ---------- */
+function open(html){const d=$('#dlg');d.innerHTML=html+'<p><button data-act="close">Закрыть</button></p>';if(!d.open)d.showModal()}
+const field=(n,t,v='',type='text')=>`<label>${t}<input name="${n}" type="${type}" value="${esc(v)}" ${type==='number'?'min="0" step="any"':'maxlength="300"'} ${n==='ach'?'':'required'}></label>`;
+const select=(n,t,list,v)=>`<label>${t}<select name="${n}">${opts(list,v)}</select></label>`;
+function playerForm(p={clan:state.clan,cls:CLS[0],rank:RANKS[0],kills:0,kd:1,wr:50,pveWins:0,pveKd:1,act:0,ach:[]}){
+  return `<form data-kind="player" data-id="${esc(p.id||'')}" class="grid">${field('nick','Ник',p.nick)}${select('clan','Клан',[['','Без клана'],...db.clans.map(c=>[c.id,c.name])],p.clan)}${select('cls','Класс',[...new Set([...CLS,p.cls])],p.cls)}${select('rank','Ранг',[...new Set([...RANKS,p.rank])],p.rank)}${select('online','Статус',[['0','офлайн'],['1','онлайн']],p.online?'1':'0')}${[['kills','Убийства PvP'],['kd','K/D PvP'],['wr','Винрейт, %'],['pveWins','Победы PvE'],['pveKd','K/D PvE'],['act','Матчей в неделю']].map(([n,t])=>field(n,t,p[n],'number')).join('')}${field('ach','Достижения через запятую',p.ach.join(', '))}<button class="on">Сохранить</button></form>`;
+}
+function showPlayer(id){
+  const p=db.players.find(x=>x.id===id); if(!p) return;
+  open(`<h2>${esc(p.nick)} <small>${esc(clanOf(p)?.name||'без клана')}</small></h2>
+    <h3>PvP</h3><div class="grid">${kpi('K/D',p.kd)}${kpi('Винрейт',p.wr+'%')}${kpi('Убийства',p.kills)}</div>
+    <h3>PvE</h3><div class="grid">${kpi('Победы',p.pveWins)}${kpi('K/D',p.pveKd)}</div>${canvas('pChart')}
+    <h3>Достижения</h3><p>${p.ach.map(a=>`<span class="tag">${esc(a)}</span> `).join('')||'Пока нет достижений.'}</p>
+    <button data-act="sync" data-id="${esc(p.id)}">Обновить из игры</button>
+    <details><summary>Редактировать показатели</summary><br>${playerForm(p)}</details>`);
+  chart('pChart','line',p.hist.map(h=>h.m),[['K/D',p.hist.map(h=>h.kd)],['Активность',p.hist.map(h=>h.act),'y1']]);
+}
+/* Записывает текущие показатели в точку текущего месяца */
+function snapshot(p){
+  const m=new Date().toLocaleString('ru',{month:'short'}).replace('.','').replace(/^./,c=>c.toUpperCase());
+  const point={m,kd:p.kd,act:p.act}, last=p.hist.at(-1);
+  if(last?.m===m) p.hist[p.hist.length-1]=point; else p.hist=[...p.hist,point].slice(-12);
+}
+async function sync(id){
+  const p=db.players.find(x=>x.id===id);
+  try{
+    const d=await api('user/stat',{name:p.nick}), w=+d.pvp_wins, l=+d.pvp_lost;
+    if(![d.kill,d.pvp].every(v=>v!=null&&Number.isFinite(+v))) throw Error('в ответе нет статистики');
+    Object.assign(p,{kills:+d.kill,kd:+d.pvp,wr:w+l?Math.round(100*w/(w+l)):p.wr,pveWins:+d.pve_wins||p.pveWins,pveKd:+d.pve||p.pveKd});
+    snapshot(p); save(); render(); showPlayer(id);
+  }catch(e){alert('Не удалось обновить: '+e.message)}
+}
+
+/* ---------- События ---------- */
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-tab],[data-clan],[data-player],[data-col],[data-act],[data-find]'); if(!el) return;
+  const d=el.dataset;
+  if(d.find) find(d.find,d.term);
+  else if(d.act==='top') find('top',$('#topcls').value);
+  else if(d.act==='keep') keep();
+  else if(d.tab){state.tab=d.tab;state.q='';render()}
+  else if(d.clan){state.clan=d.clan;renderList()}
+  else if(d.player) showPlayer(d.player);
+  else if(d.col){state.dir=state.col===d.col?-state.dir:-1;state.col=d.col;if(state.sort==='points')state.sort='kd';render()}
+  else if(d.act==='close') $('#dlg').close();
+  else if(d.act==='addPlayer') open('<h2>Новый боец</h2>'+playerForm());
+  else if(d.act==='addClan') open(`<h2>Новый клан</h2><form data-kind="clan" class="grid">${field('name','Название')}${field('tag','Тег')}${select('server','Сервер',SRV)}${field('points','Очки',0,'number')}<button class="on">Создать клан</button></form>`);
+  else if(d.act==='sync') sync(d.id);
+  else if(d.act==='reset'&&confirm('Удалить всех сохранённых игроков и кланы?')){db=empty();save();render()}
+  else if(d.act==='export'){
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob([JSON.stringify(db,null,2)],{type:'application/json'}));
+    a.download='wfstats.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  }
+});
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.dataset.player)showPlayer(e.target.dataset.player)});
+document.addEventListener('input',e=>{if(e.target.id==='q'){state.q=e.target.value;renderList()}});
+document.addEventListener('change',async e=>{
+  const t=e.target;
+  if(t.dataset.f){state[t.dataset.f]=t.value;
+    if(t.dataset.f==='mode') state.a=state.b='';
+    if(t.dataset.f==='sort'&&t.value!=='points'){state.col=t.value;state.dir=-1}
+    if(t.dataset.f==='sort'&&t.value==='points') state.col='';
+    render()}
+  else if(t.id==='imp'&&t.files[0]){
+    try{db=valid(JSON.parse(await t.files[0].text()));save();render();alert('База импортирована.')}
+    catch(err){alert('Импорт не выполнен, текущие данные не изменены: '+err.message);t.value=''}
+  }
+});
+document.addEventListener('submit',e=>{
+  e.preventDefault();
+  const f=e.target, v=Object.fromEntries(new FormData(f)), id=f.dataset.id||crypto.randomUUID();
+  for(const k in v) v[k]=v[k].trim();
+  if(Object.entries(v).some(([k,x])=>!x&&k!=='ach'&&k!=='clan')) return alert('Заполните все поля.');
+  if(f.dataset.kind==='search') return find(v.type,v.term);
+  if(f.dataset.kind==='clan'){
+    db.clans.push({...v,id,points:+v.points});state.clan=id;
+  }else{
+    if(db.players.some(p=>p.id!==id&&p.nick.toLowerCase()===v.nick.toLowerCase())) return alert('Боец с таким ником уже есть.');
+    if(+v.wr>100) return alert('Винрейт не может быть больше 100%.');
+    for(const k of ['kills','kd','wr','pveWins','pveKd','act']) v[k]=+v[k];
+    let p=db.players.find(x=>x.id===id);
+    if(!p){p={id,hist:[]};db.players.push(p)}
+    Object.assign(p,v,{online:v.online==='1',ach:v.ach.split(',').map(s=>s.trim()).filter(Boolean)});
+    snapshot(p);
+  }
+  save();$('#dlg').close();render();
+});
+render();
+</script>
+</body>
+</html>
